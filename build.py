@@ -155,6 +155,26 @@ for ch in st['children']:
 T = pd.DataFrame(T)
 Tx = T.set_index('Abr')
 abbr = dict(zip(T['Équipe'], T['Abr']))
+TID = {e['team']['abbreviation']: e['team']['id'] for ch in st['children'] for e in ch['standings']['entries']}
+with ThreadPoolExecutor(6) as p:
+    list(p.map(lambda kv: dl(f'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{kv[1]}/schedule', f'sch_{kv[0]}.json'), TID.items()))
+def _sc(x):
+    v = x.get('score')
+    return float(v.get('value', 0)) if isinstance(v, dict) else float(v or 0)
+RES = {}
+for ab in TID:
+    lst = []
+    try:
+        for ev in jload(f'sch_{ab}.json').get('events', []):
+            c = ev['competitions'][0]
+            if not c['status']['type']['completed'] or 'Regular' not in ev.get('seasonType', {}).get('name', 'Regular'):
+                continue
+            me = [x for x in c['competitors'] if x['team']['abbreviation'] == ab][0]; op = [x for x in c['competitors'] if x['team']['abbreviation'] != ab][0]
+            d_ = dt.datetime.fromisoformat(ev['date'].replace('Z', '+00:00')).astimezone(TZ)
+            lst.append({'iso': d_.isoformat(), 'd': d_.strftime('%d/%m'), 'opp': op['team']['abbreviation'], 'h': me['homeAway'] == 'home', 'pf': _sc(me), 'pa': _sc(op), 'w': _sc(me) > _sc(op)})
+    except Exception:
+        pass
+    RES[ab] = sorted(lst, key=lambda x: x['iso'], reverse=True)
 
 inj = jload('inj.json')
 I = []
@@ -176,6 +196,19 @@ for e in sb.get('events', []):
               'Handicap bookmaker': o.get('details') or '', 'Total bookmaker': o.get('overUnder'),
               'B2B ext.': t['away']['team']['abbreviation'] in played_y, 'B2B dom.': t['home']['team']['abbreviation'] in played_y})
 G = pd.DataFrame(G)
+def _ml(x):
+    try: return int(str(x).replace('+', ''))
+    except Exception: return None
+ODDS = {}
+for e in sb.get('events', []):
+    c = e['competitions'][0]; t = {x['homeAway']: x for x in c['competitors']}; o = (c.get('odds') or [{}])[0]
+    a_, h_ = t['away']['team']['abbreviation'], t['home']['team']['abbreviation']
+    hs = None
+    m_ = re.match(r'([A-Z]+)\s*([+-]?\d+(?:\.\d+)?)', o.get('details') or '')
+    if m_: hs = float(m_.group(2)) if m_.group(1) == h_ else -float(m_.group(2))
+    elif (o.get('details') or '').upper() == 'EVEN': hs = 0.0
+    ml = o.get('moneyline') or {}
+    ODDS[f'{a_} @ {h_}'] = {'hs': hs, 'mlh': _ml(((ml.get('home') or {}).get('close') or {}).get('odds')), 'mla': _ml(((ml.get('away') or {}).get('close') or {}).get('odds'))}
 
 # ---------- Modèle de picks ----------
 def recent_outs(ab):
@@ -183,6 +216,27 @@ def recent_outs(ab):
     m = M[(M['Équipe'] == ab) & (M.Joueur.isin(out_set)) & (M['general.avgMinutes'] >= 20)]
     m = m[m['Dernier match'].notna() & (m['Dernier match'] >= us_day - dt.timedelta(days=8))]
     return m
+
+# ---------- Probabilités ----------
+from math import erf, sqrt
+def Phi(x): return 0.5 * (1 + erf(x / sqrt(2)))
+SD_M, SD_T = 12.5, 18.0
+def pct(x): return int(round(100 * x))
+def S(label, val, p=None, tone='', sub=''):
+    return {'l': label, 'v': val, 'p': p, 't': tone, 's': sub}
+def tform(ab, n=10):
+    r = RES.get(ab, [])[:n]
+    if not r: return None
+    w = sum(1 for x in r if x['w'])
+    pf = sum(x['pf'] for x in r) / len(r); pa = sum(x['pa'] for x in r) / len(r)
+    return {'n': len(r), 'w': w, 'wp': w / len(r), 'pf': pf, 'pa': pa, 'tot': pf + pa}
+def rec_pct(s):
+    try:
+        w, l = [int(v) for v in str(s).split('-')[:2]]
+        return w, l, w / (w + l)
+    except Exception:
+        return None
+def imp(ml): return 100 / (ml + 100) if ml > 0 else -ml / (-ml + 100)
 
 picks, gtab = [], []
 for _, g in G.iterrows():
@@ -193,23 +247,60 @@ for _, g in G.iterrows():
     margin = (dh - da) / 2 + 2.5 + 1.5 * g['B2B ext.'] - 1.5 * g['B2B dom.'] + adj
     total = (ta['Pts marqués'] + th['Pts encaissés']) / 2 + (th['Pts marqués'] + ta['Pts encaissés']) / 2 - 1.0 * (g['B2B ext.'] + g['B2B dom.']) - min(0.1 * (oa['offensive.avgPoints'].sum() + oh['offensive.avgPoints'].sum()), 3)
     match = f'{a} @ {h}'
-    gtab.append({'Match': match, 'Écart prévu (dom.)': round(margin, 1), 'Total prévu': round(total, 1), 'Absents récents ext.': ', '.join(oa.Joueur), 'Absents récents dom.': ', '.join(oh.Joueur)})
+    od = ODDS.get(match, {})
+    gtab.append({'Match': match, 'Écart prévu (dom.)': round(margin, 1), 'Total prévu': round(total, 1), 'Absents récents ext.': ', '.join(oa.Joueur), 'Absents récents dom.': ', '.join(oh.Joueur),
+                 'p_dom': pct(Phi(margin / SD_M)), 'ml_ext': od.get('mla'), 'ml_dom': od.get('mlh')})
     fav, dog = (h, a) if margin > 0 else (a, h)
     if abs(margin) >= 3.5:
-        tf = Tx.loc[fav]
-        why = f"Écart prévu {abs(margin):.1f} pts. {fav} {tf.V}-{tf.D} ({'à domicile ' + tf.Domicile if fav == h else 'à l extérieur ' + tf.Extérieur}), 10 derniers {tf['10 derniers']}, série {tf['Série']}. {dog} : 10 derniers {Tx.loc[dog]['10 derniers']}."
+        tf = Tx.loc[fav]; isH = fav == h
+        why = f"Écart prévu {abs(margin):.1f} pts. {fav} {tf.V}-{tf.D} ({'à domicile ' + tf.Domicile if isH else 'à l extérieur ' + tf.Extérieur}), 10 derniers {tf['10 derniers']}, série {tf['Série']}. {dog} : 10 derniers {Tx.loc[dog]['10 derniers']}."
         if g['B2B ext.'] or g['B2B dom.']:
             why += ' Fatigue : ' + ', '.join([x for x, b in ((a, g['B2B ext.']), (h, g['B2B dom.'])) if b]) + ' a joué hier.'
         if len(oa) + len(oh):
             why += ' Absents : ' + ', '.join(list(oa.Joueur) + list(oh.Joueur)) + '.'
-        picks.append({'Type': 'Vainqueur', 'Match': match, 'Pick': f'{fav} gagne', 'Confiance': 'Élevée' if abs(margin) >= 7 else 'Moyenne', 'Pourquoi': why})
+        pw = Phi(abs(margin) / SD_M)
+        tiles = [S('Probabilité de victoire (modèle)', f'{pct(pw)}%', pct(pw))]
+        pm = None
+        if od.get('mlh') is not None and od.get('mla') is not None:
+            ih, ia = imp(od['mlh']), imp(od['mla']); pm = (ih if isH else ia) / (ih + ia)
+            tiles.append(S('Probabilité implicite bookmaker', f'{pct(pm)}%', pct(pm), 'n', f"cote {(od['mlh'] if isH else od['mla']):+d}"))
+            e = pw - pm
+            tiles.append(S('Value (modèle moins bookmaker)', f'{e * 100:+.1f} pts', None, 'g' if e > 0.02 else ('b' if e < -0.02 else 'n')))
+        hs = od.get('hs')
+        if hs is not None:
+            pc = Phi((margin + hs) / SD_M) if isH else 1 - Phi((margin + hs) / SD_M)
+            lf = hs if isH else -hs
+            tiles.append(S(f'Probabilité de couvrir {lf:+g}', f'{pct(pc)}%', pct(pc), '', f'écart prévu {abs(margin):.1f} vs ligne {abs(lf):.1f}'))
+        ff, fd = tform(fav), tform(dog)
+        if ff: tiles.append(S(f'Forme {fav} (10 derniers)', f"{ff['w']}-{ff['n'] - ff['w']}", pct(ff['wp']), '', f"{ff['pf']:.1f} marqués · {ff['pa']:.1f} encaissés"))
+        if fd: tiles.append(S(f'Forme {dog} (10 derniers)', f"{fd['w']}-{fd['n'] - fd['w']}", pct(fd['wp']), 'g' if fd['wp'] <= .4 else ('b' if fd['wp'] >= .6 else 'n'), f"{fd['pf']:.1f} marqués · {fd['pa']:.1f} encaissés"))
+        rv = rec_pct(tf.Domicile if isH else tf.Extérieur)
+        if rv: tiles.append(S(f"Bilan {fav} {'à domicile' if isH else 'à l extérieur'}", f'{rv[0]}-{rv[1]}', pct(rv[2])))
+        nf, nd = tf['Pts marqués'] - tf['Pts encaissés'], Tx.loc[dog]['Pts marqués'] - Tx.loc[dog]['Pts encaissés']
+        tiles.append(S('Écart de points moyen (saison)', f'{nf:+.1f} vs {nd:+.1f}', None, 'g' if nf > nd else 'b', f'{fav} contre {dog}'))
+        hh = [x for x in RES.get(fav, []) if x['opp'] == dog]
+        if hh: tiles.append(S('Confrontations cette saison', f"{sum(1 for x in hh if x['w'])}-{sum(1 for x in hh if not x['w'])}", pct(sum(1 for x in hh if x['w']) / len(hh)), '', f"écart moyen {sum(x['pf'] - x['pa'] for x in hh) / len(hh):+.1f}"))
+        picks.append({'Type': 'Vainqueur', 'Match': match, 'Pick': f'{fav} gagne', 'Confiance': 'Élevée' if abs(margin) >= 7 else 'Moyenne', 'Pourquoi': why,
+                      'Proba': pct(pw), 'Edge': round((pw - pm) * 100, 1) if pm is not None else None, 'Stats': tiles})
     line = g['Total bookmaker']
     if line:
         diff = total - line
         if abs(diff) >= 2.5:
-            picks.append({'Type': 'Total du match', 'Match': match, 'Pick': f"{'Plus' if diff > 0 else 'Moins'} de {line} pts", 'Confiance': 'Moyenne' if abs(diff) >= 4 else 'Faible',
-                          'Pourquoi': f'Total prévu {total:.1f} contre {line} chez le bookmaker (écart {diff:+.1f}).' + (' Équipe(s) en back-to-back.' if g['B2B ext.'] or g['B2B dom.'] else '')})
-    # Stats joueurs
+            over = diff > 0; side = 'Plus' if over else 'Moins'
+            po = Phi(diff / SD_T); pp = po if over else 1 - po
+            tiles = [S(f'Probabilité {side.lower()} de {line}', f'{pct(pp)}%', pct(pp)),
+                     S('Total prévu vs ligne', f'{total:.1f} vs {line}', None, 'g', f'écart {diff:+.1f} pts'),
+                     S('Value vs cote -110 (52,4 %)', f'{(pp - 0.524) * 100:+.1f} pts', None, 'g' if pp > 0.55 else 'n')]
+            for ab in (a, h):
+                r = RES.get(ab, [])[:10]
+                if r:
+                    k = sum(1 for x in r if ((x['pf'] + x['pa']) > line) == over)
+                    tiles.append(S(f'{ab} : matchs {side.lower()} la ligne (10 derniers)', f'{k}/{len(r)}', pct(k / len(r))))
+                    tiles.append(S(f'{ab} : total moyen (10 derniers)', f"{sum(x['pf'] + x['pa'] for x in r) / len(r):.1f}", None, '', f"{sum(x['pf'] for x in r) / len(r):.1f} marqués"))
+            tiles.append(S('Attaques de la saison', f"{ta['Pts marqués']:.1f} + {th['Pts marqués']:.1f}", None, '', f'{a} + {h} (points marqués par match)'))
+            picks.append({'Type': 'Total du match', 'Match': match, 'Pick': f"{side} de {line} pts", 'Confiance': 'Moyenne' if abs(diff) >= 4 else 'Faible',
+                          'Pourquoi': f'Total prévu {total:.1f} contre {line} chez le bookmaker (écart {diff:+.1f}).' + (' Équipe(s) en back-to-back.' if g['B2B ext.'] or g['B2B dom.'] else ''),
+                          'Proba': pct(pp), 'Edge': round((pp - 0.524) * 100, 1), 'Stats': tiles})
     for ab, opp in ((a, h), (h, a)):
         cand = M[(M['Équipe'] == ab) & (~M.Joueur.isin(out_set | dtd_set)) & (M['MIN L5'] >= 28)]
         for _, p in cand.iterrows():
@@ -224,15 +315,34 @@ for _, g in G.iterrows():
                 l10 = gl.head(10)[col]; hit = int((l10 > ref).sum()); l5 = gl.head(5)[col].mean()
                 if hit >= 7 and l5 > avg:
                     vs = gl[gl.opp == opp][col].tolist()
+                    h5 = int((gl.head(5)[col] > ref).sum()); hsn = float((gl[col] > ref).mean())
+                    raw = 0.5 * hit / 10 + 0.3 * hsn + 0.2 * h5 / 5
+                    pest = float(np.clip(0.5 + (raw - 0.5) * 0.65, 0.05, 0.9))
+                    tiles = [S('Probabilité estimée', f'{pct(pest)}%', pct(pest), '', 'mélange 10 derniers, 5 derniers et saison, prudence appliquée'),
+                             S('Réussite 10 derniers', f'{hit}/10', hit * 10), S('Réussite 5 derniers', f'{h5}/5', h5 * 20),
+                             S('Réussite sur la saison', f'{int((gl[col] > ref).sum())}/{len(gl)}', pct(hsn)),
+                             S(f'Moyenne saison vs ligne {ref}', f'{avg:.1f}', None, 'g' if avg > ref else 'b', f'ligne de référence {ref}'),
+                             S('Moyenne 5 derniers', f'{l5:.1f}', None, 'g' if l5 > ref else 'b'),
+                             S('Moyenne 10 derniers', f'{l10.mean():.1f}', None, 'g' if l10.mean() > ref else 'b', f'médiane {l10.median():.1f}'),
+                             S('Min / max (10 derniers)', f'{l10.min():.0f} / {l10.max():.0f}'),
+                             S('Minutes (5 derniers)', f"{gl.head(5)['minutes'].mean():.1f}"),
+                             S('Marge vs seuil de rentabilité (52,4 %)', f'{(pest - 0.524) * 100:+.1f} pts', None, 'g' if pest > 0.55 else 'n')]
+                    if vs: tiles.append(S(f'Contre {opp} cette saison', f"{sum(1 for v in vs if v > ref)}/{len(vs)}", pct(sum(1 for v in vs if v > ref) / len(vs)), '', ', '.join(str(int(v)) for v in vs)))
                     picks.append({'Type': 'Stat joueur', 'Match': match, 'Pick': f"{p.Joueur} plus de {ref} {lab}",
                                   'Confiance': 'Élevée' if hit >= 8 and l5 >= ref * 1.15 else 'Moyenne',
-                                  'Pourquoi': f"Au-dessus sur {hit} des 10 derniers matchs. Moyenne saison {avg:.1f}, 5 derniers {l5:.1f}." + (f" Contre {opp} cette saison : {', '.join(str(int(v)) for v in vs)}." if vs else ''),
-                                  '_score': hit + (l5 - ref) / max(ref, 1)})
+                                  'Pourquoi': f"Au-dessus sur {hit} des 10 derniers matchs. Moyenne saison {avg:.1f}, 5 derniers {l5:.1f}." + (f" Contre {opp} cette saison : {', '.join(str(int(v)) for v in vs)}." if vs else '') + ' La ligne est une référence (moyenne arrondie) : vérifie la ligne réelle.',
+                                  '_score': hit + (l5 - ref) / max(ref, 1), 'Proba': pct(pest), 'Edge': None, 'Stats': tiles})
 PK = pd.DataFrame(picks)
 if len(PK):
     sp = PK[PK.Type == 'Stat joueur'].sort_values('_score', ascending=False).head(6)
     PK = pd.concat([PK[PK.Type == 'Vainqueur'], sp, PK[PK.Type == 'Total du match']]).drop(columns='_score', errors='ignore').reset_index(drop=True)
 GT = pd.DataFrame(gtab)
+if len(PK):
+    PK['Score'] = [r.Proba + {'Élevée': 8, 'Moyenne': 4}.get(r.Confiance, 0) + min(max(r.Edge or 0, 0), 6) * 0.5 for r in PK.itertuples()]
+    PKX = PK[['Type', 'Match', 'Pick', 'Confiance', 'Pourquoi']].assign(**{'Proba %': PK['Proba']})
+else:
+    PKX = PK
+
 
 # ---------- Excel ----------
 wb = xlsxwriter.Workbook(OUT)
@@ -261,7 +371,7 @@ stamp = f"Mis à jour le {now:%d/%m/%Y à %H:%M} (heure de Budapest). Source : E
 wb.add_worksheet('Picks du jour')
 head('Picks du jour', f'Picks NBA – soirée du {us_day:%d/%m/%Y}', stamp)
 if len(PK):
-    ws = table('Picks du jour', PK, 3, widths=[15, 13, 34, 11, 95])
+    ws = table('Picks du jour', PKX, 3, widths=[15, 13, 34, 11, 95, 9])
     ws.conditional_format(4, 3, 3 + len(PK), 3, {'type': 'cell', 'criteria': '==', 'value': '"Élevée"', 'format': wb.add_format({'bg_color': '#C6EFCE', 'font_color': '#006100'})})
     ws.conditional_format(4, 3, 3 + len(PK), 3, {'type': 'cell', 'criteria': '==', 'value': '"Moyenne"', 'format': wb.add_format({'bg_color': '#FFEB9C', 'font_color': '#9C5700'})})
     ws.conditional_format(4, 3, 3 + len(PK), 3, {'type': 'cell', 'criteria': '==', 'value': '"Faible"', 'format': wb.add_format({'bg_color': '#F2F2F2'})})
