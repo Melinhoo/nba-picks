@@ -341,14 +341,16 @@ if STAGE >= 3:
     W = [22, 6, 5, 5, 6, 6, 6, 6, 5, 5, 5, 7, 7, 7, 5, 7, 7, 7, 7, 7, 7, 12, 11]
 
     def players_df(df):
-        x = df[[c for c, _ in colmap]].rename(columns=dict(colmap)).sort_values('PTS', ascending=False).reset_index(drop=True)
+        x = df[[c for c, _ in colmap]].rename(columns=dict(colmap)).sort_values('PTS', ascending=False)
+        x['_eq'] = df.loc[x.index, 'Équipe']
+        x = x.reset_index(drop=True)
         x['Statut'] = x['Joueur'].map(lambda j: 'Absent' if j in out_set else ('Incertain' if j in dtd_set else ''))
         return x
 
     # 7. Tous les joueurs
     wb.add_worksheet('Tous les joueurs')
     head('Tous les joueurs', f'{len(M)} joueurs – moyennes par match saison 2026-27 + forme (L5/L10 = 5/10 derniers matchs)', stamp)
-    A = players_df(M); A.insert(1, 'Équipe', M.set_index('Joueur').loc[A.Joueur, 'Équipe'].values)
+    A = players_df(M); A.insert(1, 'Équipe', A.pop('_eq'))
     ws = table('Tous les joueurs', A, 3, fmts=fm, widths=[22, 7] + W[1:])
     ws.autofilter(3, 0, 3 + len(A), A.shape[1] - 1); ws.freeze_panes(4, 1)
 
@@ -357,7 +359,7 @@ if STAGE >= 3:
         t = Tx.loc[ab]; name = ab
         wb.add_worksheet(name)
         head(name, f"{t['Équipe']} – {t.V}-{t.D}", f"Pts marqués {t['Pts marqués']:.1f} · encaissés {t['Pts encaissés']:.1f} · Dom. {t.Domicile} · Ext. {t.Extérieur} · 10 derniers {t['10 derniers']} · Série {t['Série']}")
-        x = players_df(M[M['Équipe'] == ab])
+        x = players_df(M[M['Équipe'] == ab]).drop(columns='_eq')
         ws = table(name, x, 3, fmts=fm, widths=W)
         ws.freeze_panes(4, 1)
         n = len(x)
