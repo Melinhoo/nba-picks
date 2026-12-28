@@ -2,7 +2,13 @@ name: Picks NBA quotidiens
 on:
   schedule:
     - cron: '0 7 * * *'
+    - cron: '0 20 * * *'
   workflow_dispatch:
+    inputs:
+      odds_only:
+        description: 'Cotes seules (garde les picks du matin)'
+        type: boolean
+        default: false
 permissions:
   contents: write
 jobs:
@@ -16,6 +22,8 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: python build.py
+        env:
+          ODDS_ONLY: ${{ (github.event.schedule == '0 20 * * *' || inputs.odds_only) && '1' || '0' }}
       - run: |
           git config user.name "picks-bot"
           git config user.email "bot@users.noreply.github.com"
