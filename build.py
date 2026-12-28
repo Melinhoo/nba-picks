@@ -281,7 +281,7 @@ for _, g in G.iterrows():
         hh = [x for x in RES.get(fav, []) if x['opp'] == dog]
         if hh: tiles.append(S('Confrontations cette saison', f"{sum(1 for x in hh if x['w'])}-{sum(1 for x in hh if not x['w'])}", pct(sum(1 for x in hh if x['w']) / len(hh)), '', f"écart moyen {sum(x['pf'] - x['pa'] for x in hh) / len(hh):+.1f}"))
         picks.append({'Type': 'Vainqueur', 'Match': match, 'Pick': f'{fav} gagne', 'Confiance': 'Élevée' if abs(margin) >= 7 else 'Moyenne', 'Pourquoi': why,
-                      'Proba': pct(pw), 'Edge': round((pw - pm) * 100, 1) if pm is not None else None, 'Stats': tiles})
+                      'Proba': pct(pw), 'Edge': round((pw - pm) * 100, 1) if pm is not None else None, 'Stats': tiles, 'Meta': {'k': 'w', 'team': fav, 'a': a, 'h': h}})
     line = g['Total bookmaker']
     if line:
         diff = total - line
@@ -300,7 +300,7 @@ for _, g in G.iterrows():
             tiles.append(S('Attaques de la saison', f"{ta['Pts marqués']:.1f} + {th['Pts marqués']:.1f}", None, '', f'{a} + {h} (points marqués par match)'))
             picks.append({'Type': 'Total du match', 'Match': match, 'Pick': f"{side} de {line} pts", 'Confiance': 'Moyenne' if abs(diff) >= 4 else 'Faible',
                           'Pourquoi': f'Total prévu {total:.1f} contre {line} chez le bookmaker (écart {diff:+.1f}).' + (' Équipe(s) en back-to-back.' if g['B2B ext.'] or g['B2B dom.'] else ''),
-                          'Proba': pct(pp), 'Edge': round((pp - 0.524) * 100, 1), 'Stats': tiles})
+                          'Proba': pct(pp), 'Edge': round((pp - 0.524) * 100, 1), 'Stats': tiles, 'Meta': {'k': 't', 'a': a, 'h': h, 'line': float(line), 'over': bool(over)}})
     for ab, opp in ((a, h), (h, a)):
         cand = M[(M['Équipe'] == ab) & (~M.Joueur.isin(out_set | dtd_set)) & (M['MIN L5'] >= 28)]
         for _, p in cand.iterrows():
@@ -331,11 +331,221 @@ for _, g in G.iterrows():
                     picks.append({'Type': 'Stat joueur', 'Match': match, 'Pick': f"{p.Joueur} plus de {ref} {lab}",
                                   'Confiance': 'Élevée' if hit >= 8 and l5 >= ref * 1.15 else 'Moyenne',
                                   'Pourquoi': f"Au-dessus sur {hit} des 10 derniers matchs. Moyenne saison {avg:.1f}, 5 derniers {l5:.1f}." + (f" Contre {opp} cette saison : {', '.join(str(int(v)) for v in vs)}." if vs else '') + ' La ligne est une référence (moyenne arrondie) : vérifie la ligne réelle.',
-                                  '_score': hit + (l5 - ref) / max(ref, 1), 'Proba': pct(pest), 'Edge': None, 'Stats': tiles})
+                                  '_score': hit + (l5 - ref) / max(ref, 1), 'Proba': pct(pest), 'Edge': None, 'Stats': tiles, 'Meta': {'k': 'p', 'name': p.Joueur, 'pid': str(p._id), 'col': col, 'ref': float(ref), 'a': a, 'h': h}})
 PK = pd.DataFrame(picks)
 if len(PK):
     sp = PK[PK.Type == 'Stat joueur'].sort_values('_score', ascending=False).head(6)
     PK = pd.concat([PK[PK.Type == 'Vainqueur'], sp, PK[PK.Type == 'Total du match']]).drop(columns='_score', errors='ignore').reset_index(drop=True)
+
+# ---------- Cotes Winamax / Betclic / Unibet (pages publiques, sans clé) ----------
+import unicodedata, time as _time
+_UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'Accept-Language': 'fr-FR,fr;q=0.9'}
+ALIAS = {'Los Angeles Clippers': 'LAC', 'LA Clippers': 'LAC', 'Los Angeles Lakers': 'LAL', 'Utah Jazz': 'UTAH', 'Golden State Warriors': 'GS', 'New Orleans Pelicans': 'NO', 'New York Knicks': 'NY', 'San Antonio Spurs': 'SA', 'Washington Wizards': 'WSH'}
+NAME2AB = {**dict(zip(T['Équipe'], T['Abr'])), **ALIAS}
+def nn(s): return re.sub(r'[^a-z0-9]', '', unicodedata.normalize('NFKD', str(s)).encode('ascii', 'ignore').decode().lower())
+def fnum(s):
+    m = re.search(r'(\d+(?:[.,]\d+)?)', str(s)); return float(m.group(1).replace(',', '.')) if m else None
+def _get(u, **kw):
+    _time.sleep(0.4); r = requests.get(u, headers=_UA, timeout=30, **kw); r.raise_for_status(); return r
+def _pair(name):
+    p = [x.strip() for x in re.split(r'\s+-\s+|\s+@\s+', name)]
+    return (NAME2AB.get(p[0]), NAME2AB.get(p[1])) if len(p) == 2 else (None, None)
+STATK = {'points': 'points', 'rebonds': 'totalRebounds', 'passes': 'assists'}
+def _new(): return {'h2h': {}, 'totals': {}, 'players': {}}
+def _tot(d, line, side, price):
+    d.setdefault(line, [None, None])[0 if side == 'o' else 1] = float(price)
+def _pl(e, name, stat, line, side, price):
+    _tot(e['players'].setdefault(nn(name), {}).setdefault(stat, {}), line, side, price)
+
+def fetch_winamax():
+    out = {}
+    def st(u):
+        h = _get(u).text; i = h.index('PRELOADED_STATE'); j = h.index('{', i)
+        return json.JSONDecoder().raw_decode(h[j:])[0]
+    for m in st('https://www.winamax.fr/paris-sportifs/sports/2/15/177').get('matches', {}).values():
+        a, b = _pair(m.get('title', ''))
+        if not a or not b: continue
+        try:
+            s = st(f"https://www.winamax.fr/paris-sportifs/match/{m['matchId']}")
+        except Exception as ex:
+            print('winamax match', ex); continue
+        e = _new()
+        for bt in s.get('bets', {}).values():
+            mid = bt.get('marketId'); title = bt.get('betTitle', ''); sv = bt.get('specialBetValue') or ''
+            outs = [(s['outcomes'][str(o)]['label'], s['odds'].get(str(o))) for o in bt.get('outcomes', []) if str(o) in s['outcomes']]
+            if mid == 219:
+                for lab, pr in outs:
+                    ab = NAME2AB.get(lab)
+                    if ab and pr: e['h2h'][ab] = float(pr)
+            elif mid in (225, 921, 922, 923):
+                mt = re.search(r'total=([\d.]+)', sv)
+                if not mt: continue
+                line = float(mt.group(1))
+                for lab, pr in outs:
+                    if not pr: continue
+                    side = 'o' if lab.startswith('Plus') else ('u' if lab.startswith('Moins') else None)
+                    if not side: continue
+                    if mid == 225: _tot(e['totals'], line, side, pr)
+                    else:
+                        pn = title.split(' - ', 1)[-1]
+                        _pl(e, pn, {921: 'points', 922: 'assists', 923: 'totalRebounds'}[mid], line, side, pr)
+        out[frozenset((a, b))] = e
+    return out
+
+def fetch_unibet():
+    out = {}
+    B = 'https://eu-offering-api.kambicdn.com/offering/v2018/ub/'
+    q = '?lang=fr_FR&market=FR'
+    for ev in _get(B + 'listView/basketball/nba.json' + q).json().get('events', []):
+        e0 = ev['event']; a, b = NAME2AB.get(e0.get('awayName')), NAME2AB.get(e0.get('homeName'))
+        if not a or not b: continue
+        try: offers = _get(B + f"betoffer/event/{e0['id']}.json" + q).json().get('betOffers', [])
+        except Exception as ex:
+            print('unibet match', ex); continue
+        e = _new()
+        PL = {'Points marqués par le joueur': 'points', 'Rebonds du joueur': 'totalRebounds', 'Passes décisives du joueur': 'assists'}
+        for bo in offers:
+            lab = bo['criterion']['label']; base = lab.replace(' - Prolongations incluses', '')
+            if lab.startswith('Cotes du match') and bo['betOfferType']['name'] == 'Match':
+                for o in bo['outcomes']:
+                    ab = NAME2AB.get(o.get('participant') or o.get('label'))
+                    if ab and o.get('odds'): e['h2h'][ab] = o['odds'] / 1000
+            elif lab == 'Total de points - Prolongations incluses' or base in PL:
+                for o in bo['outcomes']:
+                    if not o.get('odds') or o.get('line') is None: continue
+                    side = 'o' if o['label'] == 'Plus de' else ('u' if o['label'] == 'Moins de' else None)
+                    if not side: continue
+                    if base in PL: _pl(e, o.get('participant', ''), PL[base], o['line'] / 1000, side, o['odds'] / 1000)
+                    else: _tot(e['totals'], o['line'] / 1000, side, o['odds'] / 1000)
+        out[frozenset((a, b))] = e
+    return out
+
+def fetch_betclic():
+    out = {}
+    h = _get('https://www.betclic.fr/basket-s4/nba-c13').text
+    ms = re.search(r'<script id="ng-state" type="application/json">(.*?)</script>', h, re.S)
+    ml = []
+    def w(o):
+        if isinstance(o, dict):
+            if 'matchId' in o and 'name' in o and 'contestants' in o: ml.append(o)
+            else:
+                for v in o.values(): w(v)
+        elif isinstance(o, list):
+            for v in o: w(v)
+    w(json.loads(ms.group(1)))
+    seen = set()
+    for m in ml:
+        if m['matchId'] in seen: continue
+        seen.add(m['matchId']); a, b = _pair(m['name'])
+        if not a or not b: continue
+        try:
+            h2 = _get(f"https://www.betclic.fr/basket-s4/nba-c13/x-m{m['matchId']}").text
+            st = json.loads(re.search(r'<script id="ng-state" type="application/json">(.*?)</script>', h2, re.S).group(1))
+        except Exception as ex:
+            print('betclic match', ex); continue
+        e = _new(); mk = []
+        def w2(o):
+            if isinstance(o, dict):
+                if 'selectionMatrix' in o and o.get('name'): mk.append(o)
+                for v in o.values(): w2(v)
+            elif isinstance(o, list):
+                for v in o: w2(v)
+        w2(st)
+        for mm in mk:
+            nm = mm['name']
+            sels = [s['selectionOneof']['selection'] for row in mm['selectionMatrix'] for s in row['selections'] if s.get('selectionOneof', {}).get('oneofKind') == 'selection']
+            for s in sels:
+                if not s.get('odds') or s.get('status', 1) != 1: continue
+                n = s['name']
+                if nm == 'Vainqueur du match' or (nm == 'Vainqueur' and not e['h2h']):
+                    ab = NAME2AB.get(n)
+                    if ab: e['h2h'][ab] = float(s['odds'])
+                elif nm == 'Nombre total de points':
+                    mt = re.match(r'([+-]) de ([\d,]+)', n)
+                    if mt: _tot(e['totals'], fnum(mt.group(2)), 'o' if mt.group(1) == '+' else 'u', s['odds'])
+                elif nm == 'Nombre de points du joueur (+/-)':
+                    mt = re.match(r'(.+?) ([+-]) de ([\d,]+)$', n)
+                    if mt: _pl(e, mt.group(1), 'points', fnum(mt.group(3)), 'o' if mt.group(2) == '+' else 'u', s['odds'])
+        if not e['h2h']:
+            for s_ in ((m.get('market') or {}).get('mainSelections') or []):
+                ab = NAME2AB.get(s_.get('name'))
+                if ab and s_.get('odds'): e['h2h'][ab] = float(s_['odds'])
+        out[frozenset((a, b))] = e
+    return out
+
+OD = {}
+for bname, fn in (('Winamax', fetch_winamax), ('Betclic', fetch_betclic), ('Unibet', fetch_unibet)):
+    try:
+        res = fn()
+        for k, e in res.items(): OD.setdefault(k, {})[bname] = e
+        print('cotes', bname, len(res), 'matchs')
+    except Exception as ex:
+        print('cotes', bname, 'indisponibles :', repr(ex)[:150])
+
+def _near(d, want):
+    if not d: return None
+    ln = min(d, key=lambda x: abs(x - want)); return ln, d[ln]
+COTES = []
+for i, r in PK.iterrows() if len(PK) else []:
+    m = r.Meta; lst = []
+    for bname, e in OD.get(frozenset((m['a'], m['h'])), {}).items():
+        if m['k'] == 'w' and e['h2h'].get(m['team']): lst.append({'b': bname, 'o': e['h2h'][m['team']], 'pt': None})
+        elif m['k'] == 't':
+            nr = _near(e['totals'], m['line'])
+            if nr and nr[1][0 if m['over'] else 1]: lst.append({'b': bname, 'o': nr[1][0 if m['over'] else 1], 'pt': nr[0]})
+        elif m['k'] == 'p':
+            pe = e['players'].get(nn(m['name']), {}).get(m['col'])
+            nr = _near(pe, m['ref']) if pe else None
+            if nr and nr[1][0]: lst.append({'b': bname, 'o': nr[1][0], 'pt': nr[0]})
+    if lst:
+        want = m.get('line') if m['k'] == 't' else (m['ref'] if m['k'] == 'p' else None)
+        ok_ = [x for x in lst if x['pt'] is None or want is None or abs(x['pt'] - want) < 0.01]
+        best = max(x['o'] for x in (ok_ or lst))
+        r.Stats.insert(1, S('Meilleure cote (Winamax, Betclic, Unibet)', f'{best:.2f}', None, '', max(ok_ or lst, key=lambda x: x['o'])['b'] + ('' if ok_ else ' (ligne différente, EV non comparable)')))
+        if ok_:
+            evv = r.Proba / 100 * best - 1
+            r.Stats.insert(2, S('Gain espéré (proba modèle x meilleure cote)', f'{evv * 100:+.1f} %', None, 'g' if evv > 0.03 else ('b' if evv < 0 else 'n'), 'pour 1 euro misé, selon le modèle'))
+            r.Stats.insert(3, S('Probabilité implicite de la meilleure cote', f'{100 / best:.0f}%', int(round(100 / best))))
+    COTES.append(lst or None)
+if len(PK): PK['Cotes'] = pd.Series(COTES, index=PK.index, dtype=object)
+
+# ---------- Historique ----------
+HP = os.path.join(ROOT, 'docs', 'history.json')
+try:
+    HIST = json.load(open(HP, encoding='utf-8'))
+except Exception:
+    HIST = []
+def _gd(iso):
+    return dt.datetime.fromisoformat(iso.replace('Z', '+00:00')).astimezone(TZ).date()
+def grade(day, p):
+    d0 = dt.date.fromisoformat(day); m = p.get('Meta') or {}
+    ev = [x for x in RES.get(m.get('h'), []) if x['opp'] == m.get('a') and x['h'] and d0 <= _gd(x['iso']) <= d0 + dt.timedelta(days=3)]
+    if not ev: return None
+    ev = ev[-1]; k = m['k']
+    if k == 'w':
+        won = (ev['pf'] > ev['pa']) == (m['team'] == m['h'])
+        return {'r': 'W' if won else 'L', 'x': f"{m['a']} {ev['pa']:.0f} - {ev['pf']:.0f} {m['h']}"}
+    if k == 't':
+        tot = ev['pf'] + ev['pa']
+        if tot == m['line']: return {'r': 'P', 'x': f'total {tot:.0f}'}
+        return {'r': 'W' if (tot > m['line']) == m['over'] else 'L', 'x': f'total {tot:.0f} (ligne {m["line"]:g})'}
+    if k == 'p':
+        gl = GL.get(m['pid']) if m['pid'] in GL else GL.get(int(m['pid']) if m['pid'].isdigit() else m['pid'])
+        if gl is None: return None
+        rows = gl[[(_gd(x) == _gd(ev['iso'])) for x in gl['date']]]
+        if not len(rows): return None
+        v = float(rows.iloc[0][m['col']])
+        return {'r': 'W' if v > m['ref'] else 'L', 'x': f"{v:.0f} (ligne {m['ref']:g})"}
+    return None
+for e in HIST:
+    for p in e['picks']:
+        if p.get('res') is None:
+            try: p['res'] = grade(e['day'], p)
+            except Exception: p['res'] = None
+HIST = [e for e in HIST if e['day'] != us_day.isoformat()]
+HIST.append({'day': us_day.isoformat(), 'picks': [{'Type': r.Type, 'Match': r.Match, 'Pick': r.Pick, 'Confiance': r.Confiance, 'Proba': int(r.Proba), 'Meta': r.Meta, 'res': None} for r in PK.itertuples()] if len(PK) else []})
+HIST = sorted(HIST, key=lambda e: e['day'])[-60:]
+json.dump(HIST, open(HP, 'w', encoding='utf-8'), ensure_ascii=False)
 GT = pd.DataFrame(gtab)
 if len(PK):
     PK['Score'] = [r.Proba + {'Élevée': 8, 'Moyenne': 4}.get(r.Confiance, 0) + min(max(r.Edge or 0, 0), 6) * 0.5 for r in PK.itertuples()]

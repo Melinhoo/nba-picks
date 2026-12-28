@@ -43,7 +43,7 @@ for ab, t in Tx.iterrows():
 _picks = []
 if len(PK):
     _picks = json.loads(PK.drop(columns=['_score'], errors='ignore').to_json(orient='records', force_ascii=False))
-DATA = {'day': f'{us_day:%d/%m/%Y}', 'stamp': stamp, 'picks': _picks, 'games': _games, 'teams': _teams, 'forme': _forme, 'players': _clean(_pl)}
+DATA = {'odds_ok': bool(OD), 'hist': HIST, 'day': f'{us_day:%d/%m/%Y}', 'stamp': stamp, 'picks': _picks, 'games': _games, 'teams': _teams, 'forme': _forme, 'players': _clean(_pl)}
 _blob = _json.dumps(DATA, ensure_ascii=False, default=str).replace('</', '<\\/')
 
 TEMPLATE = r'''<!doctype html><html lang="fr"><head><meta charset="utf-8">
@@ -117,6 +117,7 @@ main{max-width:860px;margin:auto;padding:8px 14px}
 nav{position:fixed;bottom:0;left:0;right:0;background:#0e1430ee;backdrop-filter:blur(12px);display:flex;justify-content:space-around;padding:8px 4px calc(8px + env(safe-area-inset-bottom));border-top:1px solid #222b4d;z-index:9}
 nav button{background:none;border:0;color:var(--mut);display:flex;flex-direction:column;align-items:center;gap:2px;font-size:.68rem;padding:4px 9px;border-radius:12px;cursor:pointer}
 nav button span{font-size:1.3rem}nav button.on{color:#fff;background:#ffffff14}
+.cotes{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}.ck{background:#0b1020;border-radius:10px;padding:4px 9px;font-size:.78rem;display:flex;flex-direction:column;line-height:1.15;border:1px solid #2b3560}.ck small{color:var(--mut);font-size:.62rem}.ck b{font-size:.98rem}.ck em{font-style:normal;color:var(--mut);font-size:.6rem}.ck.best{border-color:var(--ok)}.ck.best b{color:var(--ok)}.cna{color:var(--mut);font-size:.7rem;margin-top:6px}
 .empty{text-align:center;color:var(--mut);padding:30px 10px}
 .foot{color:var(--mut);font-size:.72rem;padding:10px 4px 20px;line-height:1.5}.foot a{color:var(--acc)}
 .seg{display:flex;background:var(--card);border-radius:12px;padding:4px;margin:6px 0 12px}.seg button{flex:1;border:0;background:none;color:var(--mut);padding:9px;border-radius:9px;font-weight:700;font-size:.9rem;cursor:pointer}.seg button.on{background:var(--card2);color:#fff}
@@ -133,7 +134,7 @@ const c=a=>COL[a]||'#667',$=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));
 const TM=Object.fromEntries(D.teams.map(t=>[t.ab,t]));
 $('#sub').textContent='Soirée du '+D.day+' · '+D.stamp.replace(' Source : ESPN (stats, blessures, lignes DraftKings).','');
-const TABS=[['picks','🎯','Picks'],['games','📅','Matchs'],['rank','🏆','Classement'],['search','🔎','Recherche'],['form','🔥','Forme']];
+const TABS=[['picks','🎯','Picks'],['games','📅','Matchs'],['rank','🏆','Classement'],['search','🔎','Recherche'],['form','🔥','Forme'],['hist','📊','Bilan']];
 let tab=(location.hash||'#picks').slice(1);if(!TABS.some(t=>t[0]===tab))tab='picks';
 let pf='Tous',pmin=0,conf='Est',q='',showAll=false;
 const DAYKEY='fav_'+D.day;let FAV=[];try{FAV=JSON.parse(localStorage.getItem(DAYKEY)||'[]')}catch(e){}
@@ -146,16 +147,20 @@ function tg(el){el.classList.toggle('open')}
 const pcol=p=>p>=65?'var(--ok)':p>=52?'var(--mid)':'var(--bad)';
 function ring(p,lab){return `<div class="ring" style="--p:${p};--rc:${pcol(p)}"><div><b>${p}%</b><small>${lab||'proba'}</small></div></div>`}
 function tiles(P,show){return `<div class="tiles ${show?'show':''}">`+P.Stats.map(s=>{const tone=s.t||(s.p!=null?(s.p>=65?'g':s.p<45?'b':''):'');return `<div class="tile ${tone==='n'?'':tone}"><small>${esc(s.l)}</small><b>${esc(s.v)}</b>${s.p!=null?`<div class="meter"><i style="width:${s.p}%;background:${pcol(s.p)}"></i></div>`:''}${s.s?`<em>${esc(s.s)}</em>`:''}</div>`}).join('')+'</div>'}
+function cotes(p){
+ if(p.Cotes&&p.Cotes.length){const best=Math.max(...p.Cotes.map(x=>x.o));return `<div class="cotes">${p.Cotes.map(x=>`<span class="ck ${x.o===best?'best':''}"><small>${esc(x.b)}</small><b>${x.o.toFixed(2)}</b>${x.pt!=null?`<em>ligne ${x.pt}</em>`:''}</span>`).join('')}</div>`}
+ if(p.Type==='Stat joueur')return '<div class="cna">Cote joueur non trouvée : à vérifier dans ton appli</div>';
+ return D.odds_ok?'':'<div class="cna">Cotes Winamax / Betclic / Unibet non chargées</div>'}
 function pickTeam(p){const m=p.Match.split(' @ ');return p.Type==='Vainqueur'?p.Pick.split(' ')[0]:m[1]}
 function edgeTag(p){return p.Edge==null?'':`<span class="edge" style="color:${p.Edge>2?'var(--ok)':p.Edge<-2?'var(--bad)':'var(--mut)'}">value ${p.Edge>0?'+':''}${p.Edge}</span>`}
 const sorted=()=>[...D.picks].sort((a,b)=>b.Score-a.Score);
 function card(p,i){const id=pid(p),f=FAV.includes(id);
- return `<div class="card" style="--c:${c(pickTeam(p))};animation-delay:${i*35}ms" onclick="tg(this)"><div class="in"><div class="row"><div style="min-width:0"><div class="tag">${esc(p.Type)} <span class="badge b-${p.Confiance}" style="margin-left:4px">${esc(p.Confiance)}</span>${edgeTag(p)}</div><div class="pick">${esc(p.Pick)}</div><div class="match">${esc(p.Match)}</div></div><div style="display:flex;align-items:center;gap:4px"><button class="star ${f?'on':''}" onclick="toggleFav('${esc(id).replace(/'/g,"\\'")}',event)">${f?'★':'☆'}</button>${ring(p.Proba)}</div></div>${tiles(p)}<div class="why">${esc(p.Pourquoi)}</div><div class="more">Touche pour les ${p.Stats.length} indicateurs ▾</div></div></div>`}
+ return `<div class="card" style="--c:${c(pickTeam(p))};animation-delay:${i*35}ms" onclick="tg(this)"><div class="in"><div class="row"><div style="min-width:0"><div class="tag">${esc(p.Type)} <span class="badge b-${p.Confiance}" style="margin-left:4px">${esc(p.Confiance)}</span>${edgeTag(p)}</div><div class="pick">${esc(p.Pick)}</div><div class="match">${esc(p.Match)}</div>${cotes(p)}</div><div style="display:flex;align-items:center;gap:4px"><button class="star ${f?'on':''}" onclick="toggleFav('${esc(id).replace(/'/g,"\\'")}',event)">${f?'★':'☆'}</button>${ring(p.Proba)}</div></div>${tiles(p)}<div class="why">${esc(p.Pourquoi)}</div><div class="more">Touche pour les ${p.Stats.length} indicateurs ▾</div></div></div>`}
 function picks(){
  if(!D.picks.length)return '<div class="empty">Aucun pick ce soir (pas de match ou aucun signal assez fort).</div>';
  const S=sorted(),best=S[0];
  const n=k=>D.picks.filter(p=>p.Confiance===k).length,avg=Math.round(D.picks.reduce((a,p)=>a+p.Proba,0)/D.picks.length);
- let h=`<div class="card hero" style="--c:${c(pickTeam(best))}"><div class="in"><div class="crown">⭐ PICK DU JOUR</div><div class="row" style="margin-top:8px"><div style="min-width:0"><div class="pick">${esc(best.Pick)}</div><div class="match" style="color:#d6dcf5">${esc(best.Match)} · ${esc(best.Type)}</div><div style="margin-top:8px"><span class="badge b-${best.Confiance}">Confiance ${esc(best.Confiance)}</span>${edgeTag(best)}</div></div>${ring(best.Proba,'probabilité')}</div>${tiles({Stats:best.Stats.slice(0,4)},true)}<button class="btn" onclick="this.nextElementSibling.classList.toggle('show');this.textContent=this.nextElementSibling.classList.contains('show')?'Masquer l’analyse':'Voir toute l’analyse (${best.Stats.length} indicateurs)'">Voir toute l'analyse (${best.Stats.length} indicateurs)</button><div class="tiles">${best.Stats.slice(4).map(s=>`<div class="tile ${s.t==='n'?'':s.t||''}"><small>${esc(s.l)}</small><b>${esc(s.v)}</b>${s.p!=null?`<div class="meter"><i style="width:${s.p}%;background:${pcol(s.p)}"></i></div>`:''}${s.s?`<em>${esc(s.s)}</em>`:''}</div>`).join('')}</div><div class="why" style="display:block">${esc(best.Pourquoi)}</div></div></div>`;
+ let h=`<div class="card hero" style="--c:${c(pickTeam(best))}"><div class="in"><div class="crown">⭐ PICK DU JOUR</div><div class="row" style="margin-top:8px"><div style="min-width:0"><div class="pick">${esc(best.Pick)}</div><div class="match" style="color:#d6dcf5">${esc(best.Match)} · ${esc(best.Type)}</div>${cotes(best)}<div style="margin-top:8px"><span class="badge b-${best.Confiance}">Confiance ${esc(best.Confiance)}</span>${edgeTag(best)}</div></div>${ring(best.Proba,'probabilité')}</div>${tiles({Stats:best.Stats.slice(0,4)},true)}<button class="btn" onclick="this.nextElementSibling.classList.toggle('show');this.textContent=this.nextElementSibling.classList.contains('show')?'Masquer l’analyse':'Voir toute l’analyse (${best.Stats.length} indicateurs)'">Voir toute l'analyse (${best.Stats.length} indicateurs)</button><div class="tiles">${best.Stats.slice(4).map(s=>`<div class="tile ${s.t==='n'?'':s.t||''}"><small>${esc(s.l)}</small><b>${esc(s.v)}</b>${s.p!=null?`<div class="meter"><i style="width:${s.p}%;background:${pcol(s.p)}"></i></div>`:''}${s.s?`<em>${esc(s.s)}</em>`:''}</div>`).join('')}</div><div class="why" style="display:block">${esc(best.Pourquoi)}</div></div></div>`;
  const used=new Set(),combo=[];for(const p of S){const m=p.Match;if(!used.has(m)&&p.Proba>=60){used.add(m);combo.push(p)}if(combo.length===3)break}
  if(combo.length>=2){const pr=combo.reduce((a,p)=>a*p.Proba/100,1);h+=`<div class="combo"><div class="tag">🧩 Combiné du soir · ${combo.length} picks de matchs différents</div>${combo.map(p=>`<div class="l"><span>${esc(p.Pick)}</span><b style="color:${pcol(p.Proba)}">${p.Proba}%</b></div>`).join('')}<div class="row" style="margin-top:8px"><span class="match">Probabilité que tout passe (si indépendants)</span><b style="font-size:1.2rem;color:${pcol(pr*100)}">${Math.round(pr*100)}%</b></div></div>`}
  h+=`<div class="stats"><div class="stat"><b>${D.picks.length}</b><small>picks</small></div><div class="stat"><b style="color:var(--ok)">${n('Élevée')}</b><small>confiance élevée</small></div><div class="stat"><b>${avg}%</b><small>proba moyenne</small></div><div class="stat"><b>${D.games.length}</b><small>matchs</small></div></div>`;
@@ -214,8 +219,22 @@ function sres(ql){
  if(L.length)h+=`<div class="sec">Joueurs (${L.length}${L.length===40?'+':''})</div>`+plist(L);
  if(!T.length&&!L.length)h='<div class="empty">Aucun résultat.</div>';return h}
 function plist(L){return L.map(p=>`<div class="card" style="--c:${c(p['Équipe'])}" onclick="tg(this)"><div class="pl"><div class="row"><div><span class="pn">${esc(p.Joueur)}</span>${p.Statut?`<span class="st ${p.Statut==='Absent'?'A':'I'}">${esc(p.Statut)}</span>`:''}<div class="match"><span style="cursor:pointer;text-decoration:underline" onclick="event.stopPropagation();openTeam('${p['Équipe']}')">${esc(p['Équipe'])}</span> · ${esc(p.Poste||'')}</div></div><div class="nums"><div><b>${p.pts}</b><span> PTS</span></div><div><b>${p.reb}</b><span> REB</span></div><div><b>${p.ast}</b><span> AST</span></div></div></div><div class="det">${p.mj} matchs · ${p.min} min · 3PM ${p.tpm} · INT ${p.stl} · CTR ${p.blk}<br>5 derniers : ${p['PTS L5']??'-'} pts, ${p['REB L5']??'-'} reb, ${p['AST L5']??'-'} ast · 10 derniers : ${p['PTS L10']??'-'} pts</div></div></div>`).join('')}
+function hist(){
+ const H=D.hist.filter(e=>e.day<D.day.split('/').reverse().join('-')||true);
+ const all=[];H.forEach(e=>e.picks.forEach(p=>{if(p.res&&p.res.r!=='P')all.push({...p,day:e.day})}));
+ if(!all.length)return `<div class="card" style="cursor:default;--c:var(--acc)"><div class="in"><div class="pick">📊 Bilan des picks</div><div class="why" style="display:block">L'historique démarre aujourd'hui. Chaque matin, le site note automatiquement les picks de la veille (gagné ou perdu) et affiche ici le taux de réussite, par type et par niveau de confiance. Reviens demain.</div></div></div>`;
+ const rate=a=>a.length?Math.round(a.filter(p=>p.res.r==='W').length/a.length*100):null;
+ const tr=rate(all),avgp=Math.round(all.reduce((a,p)=>a+p.Proba,0)/all.length);
+ let h=`<div class="stats"><div class="stat"><b>${all.length}</b><small>picks notés</small></div><div class="stat"><b style="color:${pcol(tr)}">${tr}%</b><small>réussite</small></div><div class="stat"><b>${avgp}%</b><small>proba annoncée</small></div><div class="stat"><b>${all.filter(p=>p.res.r==='W').length}-${all.filter(p=>p.res.r==='L').length}</b><small>V-D</small></div></div>`;
+ const grp=(k,vals)=>vals.map(v=>{const a=all.filter(p=>p[k]===v);return a.length?`<div class="tile"><small>${esc(v)} (${a.length})</small><b>${rate(a)}%</b><div class="meter"><i style="width:${rate(a)}%;background:${pcol(rate(a))}"></i></div></div>`:''}).join('');
+ h+=`<div class="sec">Par type</div><div class="tiles show">${grp('Type',['Vainqueur','Stat joueur','Total du match'])}</div><div class="sec">Par confiance</div><div class="tiles show">${grp('Confiance',['Élevée','Moyenne','Faible'])}</div>`;
+ h+=`<div class="foot">Si la réussite est proche de la probabilité annoncée, le modèle est bien calibré. Un écart durable signifie qu'il faut le corriger. Un petit échantillon ne prouve rien.</div>`;
+ h+='<div class="sec">Derniers jours</div>';
+ [...H].reverse().forEach(e=>{const g=e.picks.filter(p=>p.res);if(!g.length)return;const w=g.filter(p=>p.res.r==='W').length;
+  h+=`<div class="card" style="cursor:default;--c:${w*2>=g.length?'var(--ok)':'var(--bad)'}"><div class="in"><div class="row"><b>${e.day.split('-').reverse().join('/')}</b><span class="badge ${w*2>=g.length?'b-Élevée':'b-Faible'}">${w}/${g.length}</span></div>${g.map(p=>`<div class="rs" style="grid-template-columns:1fr 30px"><span>${esc(p.Pick)}<br><small style="color:var(--mut)">${esc(p.Match)} · ${esc(p.res.x)} · prévu ${p.Proba}%</small></span><span class="wl ${p.res.r==='W'?'w':p.res.r==='L'?'l':''}" style="${p.res.r==='P'?'background:var(--lo)':''}">${p.res.r==='W'?'V':p.res.r==='L'?'D':'='}</span></div>`).join('')}</div></div>`});
+ return h}
 function renderSearch(){$('#sr').innerHTML=sres(q.trim().toLowerCase())}
-function render(){$('#app').innerHTML=({picks,games,rank,form,search})[tab]();if(tab==='search'&&q&&document.activeElement!==$('#q')){}}
+function render(){$('#app').innerHTML=({picks,games,rank,form,search,hist})[tab]();if(tab==='search'&&q&&document.activeElement!==$('#q')){}}
 nav();render();
 </script></body></html>'''
 page = TEMPLATE.replace('__DATA__', _blob)
