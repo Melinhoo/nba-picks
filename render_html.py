@@ -10,9 +10,31 @@ if len(G):
     _games = _clean(_mg)
 _pl = M.copy()
 _pl['Statut'] = _pl['Joueur'].map(lambda j: 'Absent' if j in out_set else ('Incertain' if j in dtd_set else ''))
+_LG = [('Points', 'offensive.avgPoints', 1, None), ('Rebonds', 'general.avgRebounds', 1, None), ('Passes', 'offensive.avgAssists', 1, None),
+       ('Interceptions', 'defensive.avgSteals', 1, None), ('Contres', 'defensive.avgBlocks', 1, None), ('Balles perdues', 'offensive.avgTurnovers', 1, None),
+       ('Minutes', 'general.avgMinutes', 1, None), ('Tirs réussis', 'offensive.avgFieldGoalsMade', 1, None), ('Tirs tentés', 'offensive.avgFieldGoalsAttempted', 1, None),
+       ('Tirs %', 'offensive.fieldGoalPct', 1, ('offensive.avgFieldGoalsAttempted', 5)), ('3 pts réussis', 'offensive.avgThreePointFieldGoalsMade', 1, None),
+       ('3 pts tentés', 'offensive.avgThreePointFieldGoalsAttempted', 1, None), ('3 pts %', 'offensive.threePointFieldGoalPct', 1, ('offensive.avgThreePointFieldGoalsAttempted', 2)),
+       ('LF réussis', 'offensive.avgFreeThrowsMade', 1, None), ('LF tentés', 'offensive.avgFreeThrowsAttempted', 1, None), ('LF %', 'offensive.freeThrowPct', 1, ('offensive.avgFreeThrowsAttempted', 2)),
+       ('Fautes', 'general.avgFouls', 1, None), ('Double-doubles', 'general.doubleDouble', 0, None), ('Triple-doubles', 'general.tripleDouble', 0, None)]
+_gmax = float(M['general.gamesPlayed'].max())
+_pool = M[M['general.gamesPlayed'] >= 0.5 * _gmax]
+def _lgrow(row):
+    out = []
+    for lab, col, dec, flt in _LG:
+        v = row.get(col)
+        if v is None or pd.isna(v): continue
+        rk = None
+        if row['general.gamesPlayed'] >= 0.5 * _gmax and (flt is None or row[flt[0]] >= flt[1]):
+            pl_ = _pool if flt is None else _pool[_pool[flt[0]] >= flt[1]]
+            rk = int((pl_[col] > v).sum()) + 1
+            out.append([lab, round(float(v), dec), rk, len(pl_)])
+        else: out.append([lab, round(float(v), dec), None, None])
+    return out
+_pl['lg'] = [_lgrow(r_) for _, r_ in _pl.iterrows()]
 _pl = _pl.rename(columns={'offensive.avgPoints': 'pts', 'general.avgRebounds': 'reb', 'offensive.avgAssists': 'ast', 'general.avgMinutes': 'min',
                           'offensive.avgThreePointFieldGoalsMade': 'tpm', 'general.gamesPlayed': 'mj', 'defensive.avgSteals': 'stl', 'defensive.avgBlocks': 'blk'})
-_pl = _pl[['Joueur', 'Équipe', 'Poste', 'mj', 'min', 'pts', 'reb', 'ast', 'tpm', 'stl', 'blk', 'PTS L5', 'REB L5', 'AST L5', 'PTS L10', 'Statut']].sort_values('pts', ascending=False)
+_pl = _pl[['Joueur', 'Équipe', 'Poste', 'mj', 'min', 'pts', 'reb', 'ast', 'tpm', 'stl', 'blk', 'PTS L5', 'REB L5', 'AST L5', 'PTS L10', 'Statut', 'lg']].sort_values('pts', ascending=False)
 for c in _pl.columns:
     if _pl[c].dtype.kind == 'f': _pl[c] = _pl[c].round(1)
 _forme = {'hot': [], 'cold': []}
@@ -107,7 +129,7 @@ main{max-width:860px;margin:auto;padding:8px 14px}
 .fr{display:flex;align-items:center;justify-content:space-between;padding:11px 14px}.fr .d{font-weight:800;font-size:1.05rem}.fr small{color:var(--mut)}
 .search{width:100%;padding:13px 16px;border-radius:14px;border:1px solid #2b3560;background:var(--card);color:var(--tx);font-size:1rem;margin-bottom:6px}
 .pl{padding:11px 14px}.pn{font-weight:700}.nums{display:flex;gap:12px;font-size:.88rem}.nums span{color:var(--mut)}.nums b{color:var(--tx)}
-.det{max-height:0;overflow:hidden;transition:max-height .25s;font-size:.84rem;color:#cdd4ee}.open .det{max-height:120px;margin-top:8px}
+.det{max-height:0;overflow:hidden;transition:max-height .25s;font-size:.84rem;color:#cdd4ee}.open .det{max-height:900px;margin-top:8px}.lg{display:grid;grid-template-columns:repeat(auto-fill,minmax(105px,1fr));gap:6px;margin-top:8px}.lg div{background:#0f1428;border-radius:9px;padding:6px 8px}.lg small{display:block;color:var(--mut);font-size:.68rem}.lg b{font-size:.95rem}.lg i{font-style:normal;font-size:.7rem;margin-left:5px}.lg .t1{color:var(--ok)}.lg .t2{color:#9ad}
 .st{font-size:.66rem;padding:2px 7px;border-radius:9px;margin-left:6px}.st.A{background:var(--bad);color:#fff}.st.I{background:var(--mid);color:#0b1020}
 .tp{cursor:default;border-left:5px solid var(--c)}.tp h2{margin:0;font-size:1.3rem}
 .dots{display:flex;gap:5px;margin:10px 0}.dots i{width:22px;height:22px;border-radius:7px;display:grid;place-items:center;font-style:normal;font-size:.7rem;font-weight:800;color:#0b1020}.dots .w{background:var(--ok)}.dots .l{background:var(--bad)}
@@ -218,7 +240,7 @@ function sres(ql){
  if(T.length)h+=teamPanel(T[0]);
  if(L.length)h+=`<div class="sec">Joueurs (${L.length}${L.length===40?'+':''})</div>`+plist(L);
  if(!T.length&&!L.length)h='<div class="empty">Aucun résultat.</div>';return h}
-function plist(L){return L.map(p=>`<div class="card" style="--c:${c(p['Équipe'])}" onclick="tg(this)"><div class="pl"><div class="row"><div><span class="pn">${esc(p.Joueur)}</span>${p.Statut?`<span class="st ${p.Statut==='Absent'?'A':'I'}">${esc(p.Statut)}</span>`:''}<div class="match"><span style="cursor:pointer;text-decoration:underline" onclick="event.stopPropagation();openTeam('${p['Équipe']}')">${esc(p['Équipe'])}</span> · ${esc(p.Poste||'')}</div></div><div class="nums"><div><b>${p.pts}</b><span> PTS</span></div><div><b>${p.reb}</b><span> REB</span></div><div><b>${p.ast}</b><span> AST</span></div></div></div><div class="det">${p.mj} matchs · ${p.min} min · 3PM ${p.tpm} · INT ${p.stl} · CTR ${p.blk}<br>5 derniers : ${p['PTS L5']??'-'} pts, ${p['REB L5']??'-'} reb, ${p['AST L5']??'-'} ast · 10 derniers : ${p['PTS L10']??'-'} pts</div></div></div>`).join('')}
+function plist(L){return L.map(p=>`<div class="card" style="--c:${c(p['Équipe'])}" onclick="tg(this)"><div class="pl"><div class="row"><div><span class="pn">${esc(p.Joueur)}</span>${p.Statut?`<span class="st ${p.Statut==='Absent'?'A':'I'}">${esc(p.Statut)}</span>`:''}<div class="match"><span style="cursor:pointer;text-decoration:underline" onclick="event.stopPropagation();openTeam('${p['Équipe']}')">${esc(p['Équipe'])}</span> · ${esc(p.Poste||'')}</div></div><div class="nums"><div><b>${p.pts}</b><span> PTS</span></div><div><b>${p.reb}</b><span> REB</span></div><div><b>${p.ast}</b><span> AST</span></div></div></div><div class="det">${p.mj} matchs · ${p.min} min · 3PM ${p.tpm} · INT ${p.stl} · CTR ${p.blk}<br>5 derniers : ${p['PTS L5']??'-'} pts, ${p['REB L5']??'-'} reb, ${p['AST L5']??'-'} ast · 10 derniers : ${p['PTS L10']??'-'} pts<div class="sec" style="margin:10px 0 0">Stats saison NBA (par match)</div><div class="lg">${(p.lg||[]).map(x=>`<div><small>${esc(x[0])}</small><b>${x[1]}</b>${x[2]?`<i class="${x[2]<=10?'t1':x[2]<=40?'t2':''}">#${x[2]}/${x[3]}</i>`:''}</div>`).join('')}</div><div class="foot" style="margin:6px 0 0">Rang parmi les joueurs ayant disputé au moins la moitié des matchs.</div></div></div></div>`).join('')}
 function hist(){
  const H=D.hist.filter(e=>e.day<D.day.split('/').reverse().join('-')||true);
  const all=[];H.forEach(e=>e.picks.forEach(p=>{if(p.res&&p.res.r!=='P')all.push({...p,day:e.day})}));
