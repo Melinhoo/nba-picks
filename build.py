@@ -1,0 +1,380 @@
+# NBA picks : récupère ESPN, calcule les picks, écrit docs/index.html + docs/NBA_stats_picks.xlsx
+import os, re, json, math, time, datetime as dt
+import requests
+import pandas as pd, numpy as np
+from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor
+import xlsxwriter
+from xlsxwriter.utility import xl_rowcol_to_cell, xl_cell_to_rowcol
+
+TZ = ZoneInfo('Europe/Budapest')
+ROOT = os.path.dirname(os.path.abspath(__file__))
+D = os.path.join(ROOT, 'cache') + '/'
+OUT = os.path.join(ROOT, 'docs', 'NBA_stats_picks.xlsx')
+STAGE = 3
+os.makedirs(D, exist_ok=True); os.makedirs(os.path.join(ROOT, 'docs'), exist_ok=True)
+now = dt.datetime.now(TZ)
+us_day = now.date()
+y_day = us_day - dt.timedelta(days=1)
+# ESPN date du scoreboard : avant 12:00 Budapest on veut la soirée US qui commence le soir même
+SESSION = requests.Session()
+SESSION.headers['User-Agent'] = 'Mozilla/5.0'
+
+def dl(url, fn):
+    for attempt in range(4):
+        try:
+            r = SESSION.get(url, timeout=30)
+            r.raise_for_status()
+            json.loads(r.text)
+            open(D + fn, 'w', encoding='utf-8').write(r.text)
+            return True
+        except Exception:
+            time.sleep(1.5 * (attempt + 1))
+    return False
+
+def jload(fn):
+    return json.load(open(D + fn, encoding='utf-8'))
+
+def cell(r, c):
+    return xl_rowcol_to_cell(r, c)
+
+_fmt = {}
+def _f(wb, style, nf):
+    key = (json.dumps(style, sort_keys=True), nf)
+    if key not in _fmt:
+        d = dict(style or {})
+        if nf and nf != 'General' and nf != '@':
+            d['num_format'] = nf
+        _fmt[key] = wb.add_format(d)
+    return _fmt[key]
+
+def set_cell_range(wb, ref, values, styles=None, number_format=None, header_rows=0, types=None):
+    m = re.match(r"'?([^'!]+)'?!([A-Z]+\d+)(?::([A-Z]+\d+))?", ref)
+    ws = wb.get_worksheet_by_name(m.group(1))
+    r0, c0 = xl_cell_to_rowcol(m.group(2))
+    for i, row in enumerate(values):
+        for j, v in enumerate(row):
+            st = styles[i][j] if styles else None
+            nf = number_format[i][j] if number_format else None
+            fm = _f(wb, st, nf)
+            if v is None or (isinstance(v, float) and math.isnan(v)):
+                ws.write_blank(r0 + i, c0 + j, None, fm)
+            elif isinstance(v, str) and v.startswith('='):
+                ws.write_formula(r0 + i, c0 + j, v, fm)
+            elif isinstance(v, (dt.date, dt.datetime, pd.Timestamp)):
+                ws.write_datetime(r0 + i, c0 + j, pd.Timestamp(v).to_pydatetime(), _f(wb, st, nf if nf not in (None, 'General') else 'dd/mm/yyyy'))
+            elif isinstance(v, (bool, np.bool_)):
+                ws.write(r0 + i, c0 + j, 'Oui' if v else 'Non', fm)
+            elif isinstance(v, (int, float, np.integer, np.floating)):
+                ws.write_number(r0 + i, c0 + j, float(v), fm)
+            else:
+                ws.write_string(r0 + i, c0 + j, str(v), fm)
+
+def valid_save(wb, path):
+    wb.close(); return {}
+
+# ---------- Récupération ----------
+base = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/'
+srcs = {
+    'stand.json': 'https://site.api.espn.com/apis/v2/sports/basketball/nba/standings',
+    'inj.json': base + 'injuries',
+    'sb.json': base + f'scoreboard?dates={us_day:%Y%m%d}',
+    'sb_y.json': base + f'scoreboard?dates={y_day:%Y%m%d}',
+}
+with ThreadPoolExecutor(5) as p:
+    list(p.map(lambda kv: dl(kv[1], kv[0]), srcs.items()))
+
+PU = 'https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/statistics/byathlete?region=us&lang=en&contentorigin=espn&isqualified=false&limit=100&sort=offensive.avgPoints%3Adesc&page='
+with ThreadPoolExecutor(6) as p:
+    list(p.map(lambda pg: dl(PU + str(pg), f'players_p{pg}.json'), range(1, 7)))
+pages = [jload(f'players_p{pg}.json') for pg in range(1, 7) if os.path.exists(D + f'players_p{pg}.json')]
+d = pages[0]
+rows = []
+for a in [x for pg in pages for x in pg['athletes']]:
+    ath = a['athlete']
+    r = {'Joueur': ath['displayName'], 'Équipe': ath.get('teamShortName'), 'Poste': (ath.get('position') or {}).get('abbreviation'), 'Âge': ath.get('age'), '_id': ath['id']}
+    for c in a['categories']:
+        names = [x['names'] for x in d['categories'] if x['name'] == c['name']][0]
+        for n, v in zip(names, c['totals']):
+            r[c['name'] + '.' + n] = v
+    rows.append(r)
+P = pd.DataFrame(rows)
+for c in P.columns:
+    if '.' in c:
+        P[c] = pd.to_numeric(P[c].astype(str).str.replace(',', ''), errors='coerce')
+
+rot = P[P['general.avgMinutes'] >= 15]
+with ThreadPoolExecutor(3) as p:
+    list(p.map(lambda pid: dl(f'https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{pid}/gamelog', f'gl_{pid}.json'), rot['_id']))
+
+def parse_gl(pid):
+    fn = D + f'gl_{pid}.json'
+    if not os.path.exists(fn):
+        return None
+    try:
+        g = json.load(open(fn))
+    except Exception:
+        return None
+    names = g['names']; out = []
+    for stt in g.get('seasonTypes', []):
+        if 'Regular' not in stt['displayName']:
+            continue
+        for cat in stt.get('categories', []):
+            for ev in cat.get('events') or []:
+                e = g['events'].get(ev['eventId'], {})
+                r = dict(zip(names, ev['stats'])); r['date'] = e.get('gameDate'); r['opp'] = (e.get('opponent') or {}).get('abbreviation')
+                out.append(r)
+    if not out:
+        return None
+    df = pd.DataFrame(out).sort_values('date', ascending=False)
+    for c in ['minutes', 'totalRebounds', 'assists', 'points']:
+        df[c] = pd.to_numeric(df[c], errors='coerce')
+    df['3PM'] = pd.to_numeric(df['threePointFieldGoalsMade-threePointFieldGoalsAttempted'].str.split('-').str[0], errors='coerce')
+    return df
+
+GL = {pid: g for pid in rot['_id'] for g in [parse_gl(pid)] if g is not None}
+form = []
+for pid, g in GL.items():
+    r = {'_id': pid, 'Dernier match': dt.datetime.fromisoformat(g['date'].iloc[0].replace('Z', '+00:00')).astimezone(TZ).date()}
+    for n in (5, 10):
+        h = g.head(n)
+        r[f'PTS L{n}'] = h.points.mean(); r[f'REB L{n}'] = h.totalRebounds.mean(); r[f'AST L{n}'] = h.assists.mean(); r[f'MIN L{n}'] = h.minutes.mean()
+    r['3PM L5'] = g.head(5)['3PM'].mean()
+    form.append(r)
+F = pd.DataFrame(form)
+M = P.merge(F, on='_id', how='left')
+
+st = jload('stand.json')
+T = []
+for ch in st['children']:
+    for e in ch['standings']['entries']:
+        s = {x['name']: x.get('displayValue') for x in e['stats']}
+        T.append({'Équipe': e['team']['displayName'], 'Abr': e['team']['abbreviation'], 'Conf.': 'Est' if 'East' in ch['name'] else 'Ouest',
+                  'V': int(s['wins']), 'D': int(s['losses']), 'Pts marqués': float(s['avgPointsFor']), 'Pts encaissés': float(s['avgPointsAgainst']),
+                  'Domicile': s['Home'], 'Extérieur': s['Road'], '10 derniers': s['Last Ten Games'], 'Série': s['streak']})
+T = pd.DataFrame(T)
+Tx = T.set_index('Abr')
+abbr = dict(zip(T['Équipe'], T['Abr']))
+
+inj = jload('inj.json')
+I = []
+for t in inj['injuries']:
+    for x in t['injuries']:
+        a = x.get('athlete', {})
+        I.append({'Abr': abbr.get(t.get('displayName')), 'Joueur': a.get('displayName'), 'Statut': x.get('status'), 'Détail': x.get('shortComment'), 'Mis à jour': (x.get('date') or '')[:10]})
+I = pd.DataFrame(I)
+out_set = set(I[I.Statut == 'Out'].Joueur)
+dtd_set = set(I[I.Statut != 'Out'].Joueur)
+
+sb = jload('sb.json'); sby = jload('sb_y.json')
+played_y = {x['team']['abbreviation'] for e in sby.get('events', []) for x in e['competitions'][0]['competitors']}
+G = []
+for e in sb.get('events', []):
+    c = e['competitions'][0]; t = {x['homeAway']: x for x in c['competitors']}; o = (c.get('odds') or [{}])[0]
+    G.append({'Heure (Budapest)': dt.datetime.fromisoformat(e['date'].replace('Z', '+00:00')).astimezone(TZ).strftime('%d/%m %H:%M'),
+              'Ext.': t['away']['team']['abbreviation'], 'Dom.': t['home']['team']['abbreviation'],
+              'Handicap bookmaker': o.get('details') or '', 'Total bookmaker': o.get('overUnder'),
+              'B2B ext.': t['away']['team']['abbreviation'] in played_y, 'B2B dom.': t['home']['team']['abbreviation'] in played_y})
+G = pd.DataFrame(G)
+
+# ---------- Modèle de picks ----------
+def recent_outs(ab):
+    """Absents dont le dernier match date de moins de 8 jours (absence encore peu intégrée aux moyennes)."""
+    m = M[(M['Équipe'] == ab) & (M.Joueur.isin(out_set)) & (M['general.avgMinutes'] >= 20)]
+    m = m[m['Dernier match'].notna() & (m['Dernier match'] >= us_day - dt.timedelta(days=8))]
+    return m
+
+picks, gtab = [], []
+for _, g in G.iterrows():
+    a, h = g['Ext.'], g['Dom.']; ta, th = Tx.loc[a], Tx.loc[h]
+    da, dh = ta['Pts marqués'] - ta['Pts encaissés'], th['Pts marqués'] - th['Pts encaissés']
+    oa, oh = recent_outs(a), recent_outs(h)
+    adj = float(np.clip(0.2 * (oa['offensive.avgPoints'].sum() - oh['offensive.avgPoints'].sum()), -5, 5))
+    margin = (dh - da) / 2 + 2.5 + 1.5 * g['B2B ext.'] - 1.5 * g['B2B dom.'] + adj
+    total = (ta['Pts marqués'] + th['Pts encaissés']) / 2 + (th['Pts marqués'] + ta['Pts encaissés']) / 2 - 1.0 * (g['B2B ext.'] + g['B2B dom.']) - min(0.1 * (oa['offensive.avgPoints'].sum() + oh['offensive.avgPoints'].sum()), 3)
+    match = f'{a} @ {h}'
+    gtab.append({'Match': match, 'Écart prévu (dom.)': round(margin, 1), 'Total prévu': round(total, 1), 'Absents récents ext.': ', '.join(oa.Joueur), 'Absents récents dom.': ', '.join(oh.Joueur)})
+    fav, dog = (h, a) if margin > 0 else (a, h)
+    if abs(margin) >= 3.5:
+        tf = Tx.loc[fav]
+        why = f"Écart prévu {abs(margin):.1f} pts. {fav} {tf.V}-{tf.D} ({'à domicile ' + tf.Domicile if fav == h else 'à l extérieur ' + tf.Extérieur}), 10 derniers {tf['10 derniers']}, série {tf['Série']}. {dog} : 10 derniers {Tx.loc[dog]['10 derniers']}."
+        if g['B2B ext.'] or g['B2B dom.']:
+            why += ' Fatigue : ' + ', '.join([x for x, b in ((a, g['B2B ext.']), (h, g['B2B dom.'])) if b]) + ' a joué hier.'
+        if len(oa) + len(oh):
+            why += ' Absents : ' + ', '.join(list(oa.Joueur) + list(oh.Joueur)) + '.'
+        picks.append({'Type': 'Vainqueur', 'Match': match, 'Pick': f'{fav} gagne', 'Confiance': 'Élevée' if abs(margin) >= 7 else 'Moyenne', 'Pourquoi': why})
+    line = g['Total bookmaker']
+    if line:
+        diff = total - line
+        if abs(diff) >= 2.5:
+            picks.append({'Type': 'Total du match', 'Match': match, 'Pick': f"{'Plus' if diff > 0 else 'Moins'} de {line} pts", 'Confiance': 'Moyenne' if abs(diff) >= 4 else 'Faible',
+                          'Pourquoi': f'Total prévu {total:.1f} contre {line} chez le bookmaker (écart {diff:+.1f}).' + (' Équipe(s) en back-to-back.' if g['B2B ext.'] or g['B2B dom.'] else '')})
+    # Stats joueurs
+    for ab, opp in ((a, h), (h, a)):
+        cand = M[(M['Équipe'] == ab) & (~M.Joueur.isin(out_set | dtd_set)) & (M['MIN L5'] >= 28)]
+        for _, p in cand.iterrows():
+            gl = GL.get(p._id)
+            if gl is None or len(gl) < 8:
+                continue
+            for col, key, lab in (('points', 'offensive.avgPoints', 'points'), ('totalRebounds', 'general.avgRebounds', 'rebonds'), ('assists', 'offensive.avgAssists', 'passes')):
+                avg = p[key]
+                if avg < (15 if col == 'points' else 5):
+                    continue
+                ref = math.floor(avg) + 0.5 if avg - math.floor(avg) >= 0.5 else math.floor(avg) - 0.5
+                l10 = gl.head(10)[col]; hit = int((l10 > ref).sum()); l5 = gl.head(5)[col].mean()
+                if hit >= 7 and l5 > avg:
+                    vs = gl[gl.opp == opp][col].tolist()
+                    picks.append({'Type': 'Stat joueur', 'Match': match, 'Pick': f"{p.Joueur} plus de {ref} {lab}",
+                                  'Confiance': 'Élevée' if hit >= 8 and l5 >= ref * 1.15 else 'Moyenne',
+                                  'Pourquoi': f"Au-dessus sur {hit} des 10 derniers matchs. Moyenne saison {avg:.1f}, 5 derniers {l5:.1f}." + (f" Contre {opp} cette saison : {', '.join(str(int(v)) for v in vs)}." if vs else ''),
+                                  '_score': hit + (l5 - ref) / max(ref, 1)})
+PK = pd.DataFrame(picks)
+if len(PK):
+    sp = PK[PK.Type == 'Stat joueur'].sort_values('_score', ascending=False).head(6)
+    PK = pd.concat([PK[PK.Type == 'Vainqueur'], sp, PK[PK.Type == 'Total du match']]).drop(columns='_score', errors='ignore').reset_index(drop=True)
+GT = pd.DataFrame(gtab)
+
+# ---------- Excel ----------
+wb = xlsxwriter.Workbook(OUT)
+NAVY, ORANGE = '#1D428A', '#C8102E'
+hdr = {'bold': True, 'bg_color': NAVY, 'font_color': '#FFFFFF', 'border': 1, 'text_wrap': True, 'valign': 'vcenter', 'align': 'center'}
+dat = {'border': 1, 'valign': 'vcenter'}
+title = {'bold': True, 'font_size': 16, 'font_color': NAVY}
+sub = {'italic': True, 'font_color': '#595959'}
+
+def table(ws_name, df, r0, fmts=None, widths=None):
+    n, k = df.shape
+    vals = [list(df.columns)] + df.astype(object).where(pd.notna(df), '').values.tolist()
+    nf = [['@'] * k] + [[(fmts or {}).get(c, 'General') for c in df.columns]] * n
+    set_cell_range(wb, f"'{ws_name}'!{cell(r0, 0)}:{cell(r0 + n, k - 1)}", values=vals, styles=[[hdr] * k] + [[dat] * k] * n, number_format=nf, header_rows=1)
+    ws = wb.get_worksheet_by_name(ws_name)
+    for i, w in enumerate(widths or [14] * k):
+        ws.set_column(i, i, w)
+    return ws
+
+def head(ws_name, t, s):
+    set_cell_range(wb, f"'{ws_name}'!A1:A2", values=[[t], [s]], styles=[[title], [sub]], types='str')
+
+stamp = f"Mis à jour le {now:%d/%m/%Y à %H:%M} (heure de Budapest). Source : ESPN (stats, blessures, lignes DraftKings)."
+
+# 1. Picks du jour
+wb.add_worksheet('Picks du jour')
+head('Picks du jour', f'Picks NBA – soirée du {us_day:%d/%m/%Y}', stamp)
+if len(PK):
+    ws = table('Picks du jour', PK, 3, widths=[15, 13, 34, 11, 95])
+    ws.conditional_format(4, 3, 3 + len(PK), 3, {'type': 'cell', 'criteria': '==', 'value': '"Élevée"', 'format': wb.add_format({'bg_color': '#C6EFCE', 'font_color': '#006100'})})
+    ws.conditional_format(4, 3, 3 + len(PK), 3, {'type': 'cell', 'criteria': '==', 'value': '"Moyenne"', 'format': wb.add_format({'bg_color': '#FFEB9C', 'font_color': '#9C5700'})})
+    ws.conditional_format(4, 3, 3 + len(PK), 3, {'type': 'cell', 'criteria': '==', 'value': '"Faible"', 'format': wb.add_format({'bg_color': '#F2F2F2'})})
+    r = 5 + len(PK)
+else:
+    set_cell_range(wb, "'Picks du jour'!A4", values=[['Aucun pick ce soir (pas de match ou aucun signal assez fort).']], types='str'); r = 6
+set_cell_range(wb, f"'Picks du jour'!{cell(r, 0)}:{cell(r + 1, 0)}", values=[['Les picks sont des analyses statistiques, pas des certitudes. Compare toujours avec la ligne réelle de ton site et ne mise que ce que tu peux perdre.'], ['Aide : Joueurs Info Service 09 74 75 13 13.']], styles=[[sub]] * 2, types='str')
+wb.get_worksheet_by_name('Picks du jour').freeze_panes(4, 0)
+
+# 2. Matchs du soir
+wb.add_worksheet('Matchs du soir')
+head('Matchs du soir', 'Programme, lignes des bookmakers et prévisions du modèle', stamp)
+if len(G):
+    MG = pd.concat([G.reset_index(drop=True), GT.drop(columns='Match')], axis=1)
+    MG['B2B ext.'] = MG['B2B ext.'].map({True: 'Oui', False: 'Non'}); MG['B2B dom.'] = MG['B2B dom.'].map({True: 'Oui', False: 'Non'})
+    table('Matchs du soir', MG, 3, fmts={'Total bookmaker': '0.0', 'Écart prévu (dom.)': '+0.0;-0.0', 'Total prévu': '0.0'}, widths=[15, 7, 7, 16, 13, 9, 9, 14, 11, 30, 30])
+    set_cell_range(wb, f"'Matchs du soir'!A{6 + len(MG)}", values=[["Écart prévu : positif = l'équipe à domicile gagne de X points. B2B = a joué la veille."]], styles=[[sub]], types='str')
+
+if STAGE >= 2:
+    # 3. Classement
+    wb.add_worksheet('Classement')
+    head('Classement', 'Classement par conférence', stamp)
+    TT = T.copy()
+    r0 = 3
+    for conf in ('Est', 'Ouest'):
+        c = TT[TT['Conf.'] == conf].sort_values(['V', 'D'], ascending=[False, True]).reset_index(drop=True)
+        c.insert(0, 'Rang', range(1, len(c) + 1))
+        c = c.drop(columns=['Conf.'])
+        n = len(c)
+        c['% V'] = [f'={cell(r0 + 1 + i, 3)}/({cell(r0 + 1 + i, 3)}+{cell(r0 + 1 + i, 4)})' for i in range(n)]
+        c['Écart moyen'] = [f'={cell(r0 + 1 + i, 5)}-{cell(r0 + 1 + i, 6)}' for i in range(n)]
+        set_cell_range(wb, f"'Classement'!{cell(r0 - 1, 0)}", values=[[f'Conférence {conf}']], styles=[[{'bold': True, 'font_size': 12, 'font_color': ORANGE}]], types='str')
+        ws = table('Classement', c, r0, fmts={'% V': '0.0%', 'Pts marqués': '0.0', 'Pts encaissés': '0.0', 'Écart moyen': '+0.0;-0.0'}, widths=[6, 24, 6, 5, 5, 11, 12, 10, 10, 11, 8, 9, 11])
+        ws.conditional_format(r0 + 1, 12, r0 + n, 12, {'type': '3_color_scale', 'min_color': '#F8696B', 'mid_color': '#FFFFFF', 'max_color': '#63BE7B'})
+        r0 += n + 4
+
+    # 4. Leaders
+    wb.add_worksheet('Leaders')
+    head('Leaders', 'Top 15 par catégorie (moyennes par match, min. 15 matchs)', stamp)
+    Q = M[M['general.gamesPlayed'] >= 15]
+    cats = [('Points', 'offensive.avgPoints'), ('Rebonds', 'general.avgRebounds'), ('Passes', 'offensive.avgAssists'), ('Interceptions', 'defensive.avgSteals'), ('Contres', 'defensive.avgBlocks'), ('3 pts réussis', 'offensive.avgThreePointFieldGoalsMade')]
+    for j, (lab, col) in enumerate(cats):
+        top = Q.nlargest(15, col)[['Joueur', 'Équipe', col]].rename(columns={col: lab}).reset_index(drop=True)
+        c0 = j * 4
+        vals = [['Joueur', 'Équipe', lab]] + top.values.tolist()
+        set_cell_range(wb, f"'Leaders'!{cell(3, c0)}:{cell(18, c0 + 2)}", values=vals, styles=[[hdr] * 3] + [[dat] * 3] * 15, number_format=[['@'] * 3] + [['@', '@', '0.0']] * 15, header_rows=1)
+        ws = wb.get_worksheet_by_name('Leaders'); ws.set_column(c0, c0, 22); ws.set_column(c0 + 1, c0 + 1, 7); ws.set_column(c0 + 2, c0 + 2, 10); ws.set_column(c0 + 3, c0 + 3, 2)
+
+    # 5. Forme
+    wb.add_worksheet('Forme')
+    head('Forme', 'Joueurs en forme et en baisse (points : 5 derniers matchs vs saison, min. 25 min/match)', stamp)
+    Z = M[(M['general.avgMinutes'] >= 25) & M['PTS L5'].notna()].copy()
+    Z['Écart'] = Z['PTS L5'] - Z['offensive.avgPoints']
+    cols = ['Joueur', 'Équipe', 'offensive.avgPoints', 'PTS L5', 'Écart']
+    ren = {'offensive.avgPoints': 'PTS saison', 'PTS L5': 'PTS 5 derniers'}
+    for j, (lab, df) in enumerate((('En forme 🔥', Z.nlargest(15, 'Écart')), ('En baisse ❄️', Z.nsmallest(15, 'Écart')))):
+        c0 = j * 6; t = df[cols].rename(columns=ren).reset_index(drop=True)
+        set_cell_range(wb, f"'Forme'!{cell(2, c0)}", values=[[lab]], styles=[[{'bold': True, 'font_size': 12, 'font_color': ORANGE}]], types='str')
+        vals = [list(t.columns)] + t.values.tolist()
+        set_cell_range(wb, f"'Forme'!{cell(3, c0)}:{cell(3 + len(t), c0 + 4)}", values=vals, styles=[[hdr] * 5] + [[dat] * 5] * len(t), number_format=[['@'] * 5] + [['@', '@', '0.0', '0.0', '+0.0;-0.0']] * len(t), header_rows=1)
+        ws = wb.get_worksheet_by_name('Forme'); ws.set_column(c0, c0, 22); ws.set_column(c0 + 1, c0 + 4, 10); ws.set_column(c0 + 5, c0 + 5, 3)
+
+    # 6. Blessures
+    wb.add_worksheet('Blessures')
+    head('Blessures', 'Joueurs absents ou incertains', stamp)
+    IB = I.sort_values(['Abr', 'Statut']).rename(columns={'Abr': 'Équipe'})[['Équipe', 'Joueur', 'Statut', 'Mis à jour', 'Détail']]
+    IB['Statut'] = IB['Statut'].replace({'Out': 'Absent', 'Day-To-Day': 'Incertain', 'Questionable': 'Incertain', 'Doubtful': 'Douteux'})
+    ws = table('Blessures', IB.reset_index(drop=True), 3, widths=[8, 24, 11, 11, 110])
+    ws.autofilter(3, 0, 3 + len(IB), 4)
+
+if STAGE >= 3:
+    colmap = [('Joueur', 'Joueur'), ('Poste', 'Poste'), ('Âge', 'Âge'), ('general.gamesPlayed', 'MJ'), ('general.avgMinutes', 'MIN'), ('offensive.avgPoints', 'PTS'), ('general.avgRebounds', 'REB'), ('offensive.avgAssists', 'AST'),
+              ('defensive.avgSteals', 'INT'), ('defensive.avgBlocks', 'CTR'), ('offensive.avgTurnovers', 'BP'), ('offensive.fieldGoalPct', 'TIR %'), ('offensive.threePointFieldGoalPct', '3PT %'), ('offensive.freeThrowPct', 'LF %'),
+              ('offensive.avgThreePointFieldGoalsMade', '3PM'), ('PTS L5', 'PTS L5'), ('REB L5', 'REB L5'), ('AST L5', 'AST L5'), ('PTS L10', 'PTS L10'), ('REB L10', 'REB L10'), ('AST L10', 'AST L10'), ('Dernier match', 'Dernier match')]
+    fm = {'MIN': '0.0', 'PTS': '0.0', 'REB': '0.0', 'AST': '0.0', 'INT': '0.0', 'CTR': '0.0', 'BP': '0.0', 'TIR %': '0.0', '3PT %': '0.0', 'LF %': '0.0', '3PM': '0.0',
+          'PTS L5': '0.0', 'REB L5': '0.0', 'AST L5': '0.0', 'PTS L10': '0.0', 'REB L10': '0.0', 'AST L10': '0.0', 'Dernier match': 'dd/mm/yyyy', 'MJ': '0', 'Âge': '0'}
+    W = [22, 6, 5, 5, 6, 6, 6, 6, 5, 5, 5, 7, 7, 7, 5, 7, 7, 7, 7, 7, 7, 12, 11]
+
+    def players_df(df):
+        x = df[[c for c, _ in colmap]].rename(columns=dict(colmap)).sort_values('PTS', ascending=False).reset_index(drop=True)
+        x['Statut'] = x['Joueur'].map(lambda j: 'Absent' if j in out_set else ('Incertain' if j in dtd_set else ''))
+        return x
+
+    # 7. Tous les joueurs
+    wb.add_worksheet('Tous les joueurs')
+    head('Tous les joueurs', f'{len(M)} joueurs – moyennes par match saison 2026-27 + forme (L5/L10 = 5/10 derniers matchs)', stamp)
+    A = players_df(M); A.insert(1, 'Équipe', M.set_index('Joueur').loc[A.Joueur, 'Équipe'].values)
+    ws = table('Tous les joueurs', A, 3, fmts=fm, widths=[22, 7] + W[1:])
+    ws.autofilter(3, 0, 3 + len(A), A.shape[1] - 1); ws.freeze_panes(4, 1)
+
+    # 8. Une feuille par équipe
+    for ab in sorted(T.Abr):
+        t = Tx.loc[ab]; name = ab
+        wb.add_worksheet(name)
+        head(name, f"{t['Équipe']} – {t.V}-{t.D}", f"Pts marqués {t['Pts marqués']:.1f} · encaissés {t['Pts encaissés']:.1f} · Dom. {t.Domicile} · Ext. {t.Extérieur} · 10 derniers {t['10 derniers']} · Série {t['Série']}")
+        x = players_df(M[M['Équipe'] == ab])
+        ws = table(name, x, 3, fmts=fm, widths=W)
+        ws.freeze_panes(4, 1)
+        n = len(x)
+        ws.conditional_format(4, 15, 3 + n, 15, {'type': 'formula', 'criteria': f'=AND(P5<>"",P5>F5*1.15)', 'format': wb.add_format({'bg_color': '#C6EFCE'})})
+        ws.conditional_format(4, 15, 3 + n, 15, {'type': 'formula', 'criteria': f'=AND(P5<>"",P5<F5*0.85)', 'format': wb.add_format({'bg_color': '#FFC7CE'})})
+        ws.conditional_format(4, 22, 3 + n, 22, {'type': 'cell', 'criteria': '==', 'value': '"Absent"', 'format': wb.add_format({'font_color': '#C00000', 'bold': True})})
+
+    # Lexique
+    wb.add_worksheet('Lexique')
+    lex = [['Abréviation', 'Signification'], ['MJ', 'Matchs joués'], ['MIN', 'Minutes par match'], ['PTS / REB / AST', 'Points / rebonds / passes décisives par match'], ['INT / CTR / BP', 'Interceptions / contres / balles perdues'],
+           ['TIR % / 3PT % / LF %', 'Réussite aux tirs / à 3 points / aux lancers francs'], ['3PM', 'Paniers à 3 points réussis par match'], ['L5 / L10', 'Moyenne sur les 5 / 10 derniers matchs'],
+           ['B2B', 'Back-to-back : l\'équipe a joué la veille (fatigue)'], ['Écart prévu', 'Marge de victoire prévue par le modèle pour l\'équipe à domicile'],
+           ['Modèle', 'Écart = (bilan pts dom. – bilan pts ext.)/2 + 2,5 pts avantage domicile ± 1,5 si B2B ± absences récentes. Pick vainqueur si écart ≥ 3,5 (élevée si ≥ 7).'],
+           ['Stat joueur', 'Proposé si le joueur dépasse la ligne de référence sur au moins 7 des 10 derniers matchs et est au-dessus de sa moyenne sur les 5 derniers.']]
+    set_cell_range(wb, f"'Lexique'!A1:B{len(lex)}", values=lex, styles=[[hdr] * 2] + [[dat] * 2] * (len(lex) - 1), header_rows=1, types='str')
+    wb.get_worksheet_by_name('Lexique').set_column(0, 0, 22); wb.get_worksheet_by_name('Lexique').set_column(1, 1, 120)
+
+report = valid_save(wb, OUT)
+exec(open(os.path.join(ROOT,'render_html.py'),encoding='utf-8').read())
+print('OK', OUT, 'stage', STAGE, '| matchs', len(G), '| picks', len(PK), '| erreurs formules', report.get('formula_results', {}).get('total_errors'))
